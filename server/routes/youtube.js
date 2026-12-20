@@ -1,7 +1,9 @@
 const express = require('express')
+const fs = require('fs')
 const router = express.Router()
 const { protect, protectOptional } = require('../middleware/auth')
 const youtube = require('../services/youtubeService')
+const youtubeDownload = require('../services/youtubeDownloadService')
 const YouTubeFavorite = require('../models/YouTubeFavorite')
 const YouTubeHistory = require('../models/YouTubeHistory')
 const SchoolPost = require('../models/SchoolPost')
@@ -124,59 +126,10 @@ router.get('/ad-config', protectOptional, async (req, res) => {
   }
 })
 
-// ───────────────────────── MOTEUR DE TÉLÉCHARGEMENT MULTI-FORMAT (SNAPTUBE ENGINE) ─────────────────────────
-// Normalise les formats demandés (musique: mp3, m4a ; vidéo: 360, 480, 720, 1080)
-function normalizeDownloadFormat(format, quality) {
-  const f = String(format || '').toLowerCase().trim()
-  const q = String(quality || '').toLowerCase().trim()
-  if (f === 'm4a' || q === 'm4a') return 'm4a'
-  if (f.includes('mp3') || f === 'music' || f === 'audio') return 'mp3'
-  if (f === '360' || q === '360p' || q === '360') return '360'
-  if (f === '480' || q === '480p' || q === '480') return '480'
-  if (f === '1080' || q === '1080p' || q === '1080') return '1080'
-  return '720' // Qualité vidéo par défaut : 720p HD
-}
-
-// 1. Initialise la tâche de conversion
-async function initDownloadJob(videoId, format) {
-  const fmt = normalizeDownloadFormat(format)
-  const initUrl = `https://loader.to/ajax/download.php?button=1&start=1&end=1&format=${encodeURIComponent(fmt)}&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`
-
-  const res = await fetch(initUrl, {
-    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-    signal: AbortSignal.timeout(10000),
-  })
-  if (!res.ok) throw new Error(`Moteur de conversion indisponible (${res.status})`)
-  const data = await res.json()
-  if (!data || !data.success) throw new Error(data?.message || 'Impossible d\'initialiser le téléchargement.')
-  return {
-    id: data.id,
-    progressUrl: data.progress_url,
-    title: data.title || '',
-    format: fmt,
-  }
-}
-
-// 2. Vérifie la progression d'un téléchargement en cours
-async function pollDownloadProgress(progressUrl) {
-  const res = await fetch(progressUrl, {
-    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-    signal: AbortSignal.timeout(8000),
-  })
-  if (!res.ok) throw new Error(`Erreur lors du suivi de conversion (${res.status})`)
-  const data = await res.json()
-  return {
-    progress: Number(data.progress) || 0,
-    text: data.text || '',
-    downloadUrl: data.download_url || null,
-    title: data.title || '',
-    format: data.format || '',
-  }
-}
-
-// POST /api/youtube/download/init — Démarre la préparation d'un fichier audio ou vidéo
+// ───────────────────────── MOTEUR DE TÉLÉCHARGEMENT MULTI-FORMAT KATDTUBE (AUTONOME) ─────────────────────────
+// POST /api/youtube/download/init — Démarre la préparation d'un fichier audio (M4A/MP3) ou vidéo (360p-1080p MP4)
 router.post('/download/init', protectOptional, async (req, res) => {
-  const { videoId, format, quality } = req.body || {}
+  const { videoId, format, quality, title } = req.body || {}
   if (!VIDEO_ID_RE.test(String(videoId || ''))) return res.status(400).json({ message: 'Identifiant vidéo invalide.' })
   try {
     const cfg = await youtube.resolveConfig()
@@ -186,40 +139,94 @@ router.post('/download/init', protectOptional, async (req, res) => {
   if (downloadRateLimited(rateKey)) return res.status(429).json({ message: 'Trop de requêtes de téléchargement. Réessayez dans un instant.' })
 
   try {
-    const job = await initDownloadJob(videoId, format || quality)
+    const job = youtubeDownload.startDownloadJob(videoId, format, quality, title || '')
     res.json({ success: true, ...job })
   } catch (err) {
     console.error('[youtube] download init error:', err.message)
-    res.status(502).json({ success: false, message: 'Impossible d\'initialiser la conversion du fichier. Réessayez.' })
+    res.status(err.status || 500).json({ success: false, message: err.message || "Impossible d'initialiser le téléchargement." })
   }
 })
 
-// GET /api/youtube/download/progress — Vérifie l'état de conversion pour la barre de progression SnapTube
+// GET /api/youtube/download/progress — Vérifie l'état de préparation pour la barre de progression KATDTUBE
 router.get('/download/progress', protectOptional, async (req, res) => {
-  const progressUrl = String(req.query.url || '').trim()
-  if (!progressUrl) return res.status(400).json({ message: 'URL de suivi manquante.' })
+  const jobId = String(req.query.jobId || req.query.url || '').trim()
+  if (!jobId) return res.status(400).json({ success: false, status: 'error', message: 'Identifiant de tâche manquant.' })
 
-  // Sécurité : autoriser uniquement les domaines du moteur de conversion
-  try {
-    const parsed = new URL(progressUrl)
-    const allowed = ['loader.to', 'affadaffa.com', 'savenow.to', 'oceansaver.net']
-    if (!allowed.some((d) => parsed.hostname === d || parsed.hostname.endsWith('.' + d))) {
-      return res.status(400).json({ message: 'Domaine de conversion non autorisé.' })
-    }
-  } catch (_) {
-    return res.status(400).json({ message: 'URL de progression invalide.' })
+  const status = youtubeDownload.getJobStatus(jobId)
+  if (!status) {
+    return res.status(404).json({
+      success: false,
+      status: 'error',
+      message: 'Tâche de téléchargement expirée ou introuvable. Veuillez relancer.',
+    })
   }
 
+  res.json({ success: true, ...status })
+})
+
+// GET /api/youtube/download-job/:jobId — Livre le fichier prêt (MP4/MP3/M4A) avec Content-Disposition: attachment
+router.get('/download-job/:jobId', async (req, res) => {
+  const job = youtubeDownload.getJobInternal(req.params.jobId)
+  if (!job || job.status !== 'done') {
+    return res.status(404).send('Fichier expiré ou non disponible. Veuillez relancer le téléchargement.')
+  }
+
+  const safeFilename = youtubeDownload.sanitizeFilename(req.query.name || job.filename, job.ext)
+
   try {
-    const status = await pollDownloadProgress(progressUrl)
-    res.json({ success: true, ...status })
+    if (job.mode === 'proxy' && job.proxyUrl) {
+      await youtubeDownload.streamProxyRanged(
+        job.proxyUrl,
+        job.proxyUa,
+        job.fileSize,
+        req,
+        res,
+        job.mimeType,
+        safeFilename
+      )
+      return
+    }
+
+    if (job.mode === 'file' && job.filePath && fs.existsSync(job.filePath)) {
+      const stat = fs.statSync(job.filePath)
+      const total = stat.size
+
+      res.setHeader('Content-Type', job.mimeType || 'application/octet-stream')
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}`)
+      res.setHeader('Accept-Ranges', 'bytes')
+      res.setHeader('Cache-Control', 'private, no-store')
+
+      const rangeHdr = req.headers.range
+      if (rangeHdr) {
+        const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHdr)
+        if (m) {
+          const start = Math.min(total - 1, Number(m[1]))
+          const end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1
+          res.status(206)
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`)
+          res.setHeader('Content-Length', String(end - start + 1))
+          const stream = fs.createReadStream(job.filePath, { start, end })
+          req.on('close', () => { try { stream.destroy() } catch (_) {} })
+          stream.pipe(res)
+          return
+        }
+      }
+
+      res.setHeader('Content-Length', String(total))
+      const stream = fs.createReadStream(job.filePath)
+      req.on('close', () => { try { stream.destroy() } catch (_) {} })
+      stream.pipe(res)
+      return
+    }
+
+    return res.status(404).send('Fichier temporaire introuvable. Veuillez relancer le téléchargement.')
   } catch (err) {
-    res.status(502).json({ success: false, message: err.message })
+    console.error('[youtube] download-job stream error:', err.message)
+    if (!res.headersSent) res.status(502).send('Erreur lors de la transmission du fichier.')
   }
 })
 
-// GET /api/youtube/download/:videoId — Téléchargement direct avec redirection 302 vers le flux préparé
-// Compatible avec les liens <a href="..." download> directs sur mobile et PC
+// GET /api/youtube/download/:videoId — Téléchargement direct (prépare la tâche puis redirige vers /download-job/:id)
 router.get('/download/:videoId', protectOptional, async (req, res) => {
   const videoId = req.params.videoId
   if (!VIDEO_ID_RE.test(videoId)) return res.status(400).json({ message: 'Identifiant vidéo invalide.' })
@@ -230,93 +237,47 @@ router.get('/download/:videoId', protectOptional, async (req, res) => {
   const rateKey = req.user?._id || req.ip || 'anon'
   if (downloadRateLimited(rateKey)) return res.status(429).json({ message: 'Trop de téléchargements. Réessayez dans un instant.' })
 
-  const fmt = normalizeDownloadFormat(req.query.format, req.query.quality)
-
   try {
-    const job = await initDownloadJob(videoId, fmt)
-    const pUrl = job.progressUrl
-    if (!pUrl) throw new Error('URL de conversion introuvable.')
-
-    // Attend la fin de la conversion (jusqu'à 25 secondes)
-    const maxWaitMs = 25000
+    const job = youtubeDownload.startDownloadJob(videoId, req.query.format, req.query.quality)
+    const maxWaitMs = 90000
     const start = Date.now()
-    let finalUrl = null
 
     while (Date.now() - start < maxWaitMs) {
-      await new Promise((r) => setTimeout(r, 1200))
-      try {
-        const pStatus = await pollDownloadProgress(pUrl)
-        if (pStatus.downloadUrl) {
-          finalUrl = pStatus.downloadUrl
-          break
-        }
-      } catch (_) {}
+      const st = youtubeDownload.getJobStatus(job.id)
+      if (!st) break
+      if (st.status === 'done' && st.downloadUrl) {
+        return res.redirect(302, st.downloadUrl)
+      }
+      if (st.status === 'error') {
+        return res.status(500).json({ success: false, message: st.error || 'Téléchargement impossible pour cette vidéo.' })
+      }
+      await new Promise((r) => setTimeout(r, 600))
     }
 
-    if (!finalUrl) {
-      return res.status(504).json({
-        success: false,
-        message: 'La conversion prend plus de temps que prévu. Veuillez utiliser la fenêtre de téléchargement pour suivre la progression.',
-      })
-    }
-
-    // Redirection directe vers le fichier final avec Content-Disposition: attachment
-    res.redirect(302, finalUrl)
+    return res.status(504).json({
+      success: false,
+      message: 'La préparation prend plus de temps que prévu. Utilisez la fenêtre de téléchargement KATDTUBE.',
+    })
   } catch (err) {
     console.error('[youtube] direct download failed:', err.message)
     if (!res.headersSent) {
-      res.status(500).json({ success: false, message: 'Téléchargement direct impossible pour cette vidéo. Veuillez réessayer avec un autre format.' })
+      res.status(err.status || 500).json({ success: false, message: err.message || 'Téléchargement direct impossible pour cette vidéo.' })
     }
   }
 })
 
-// GET /api/youtube/download-file?url=...&name=... — Relai de téléchargement pour forcer l'enregistrement direct
-// Résout le problème des navigateurs mobiles qui bloquent les redirections tierces ou les balises <a> cross-origin.
+// GET /api/youtube/download-file — Compatibilité ascendante avec les anciens clients en cache
 router.get('/download-file', async (req, res) => {
   const fileUrl = String(req.query.url || '').trim()
-  const rawName = String(req.query.name || 'katdtube-media').trim()
+  const rawName = String(req.query.name || '').trim()
   if (!fileUrl) return res.status(400).send('URL de fichier manquante')
 
-  try {
-    const parsed = new URL(fileUrl)
-    const allowed = ['loader.to', 'affadaffa.com', 'savenow.to', 'oceansaver.net']
-    if (!allowed.some((d) => parsed.hostname === d || parsed.hostname.endsWith('.' + d))) {
-      return res.status(400).send('Domaine non autorisé')
-    }
-
-    const safeFilename = rawName.replace(/[^\w\s.-]+/g, '_').slice(0, 100) || 'media.mp4'
-
-    const remoteRes = await fetch(fileUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      },
-    })
-
-    if (!remoteRes.ok) {
-      return res.redirect(302, fileUrl)
-    }
-
-    const contentType = remoteRes.headers.get('content-type') || 'application/octet-stream'
-    const contentLength = remoteRes.headers.get('content-length')
-
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeFilename)}"`)
-    res.setHeader('Content-Type', contentType)
-    if (contentLength) res.setHeader('Content-Length', contentLength)
-
-    const { Readable } = require('stream')
-    if (remoteRes.body && typeof Readable.fromWeb === 'function') {
-      Readable.fromWeb(remoteRes.body).pipe(res)
-    } else {
-      res.redirect(302, fileUrl)
-    }
-  } catch (err) {
-    console.error('[youtube] download relay error:', err.message)
-    try {
-      res.redirect(302, fileUrl)
-    } catch (_) {
-      if (!res.headersSent) res.status(500).send('Erreur de téléchargement')
-    }
+  const m = fileUrl.match(/\/api\/youtube\/download-job\/([a-f0-9]{16,64})/i)
+  if (m) {
+    const target = `/api/youtube/download-job/${m[1]}${rawName ? `?name=${encodeURIComponent(rawName)}` : ''}`
+    return res.redirect(302, target)
   }
+  return res.status(410).send('Lien de téléchargement expiré. Veuillez rafraîchir la page et relancer le téléchargement.')
 })
 
 // ───────────────────────── FAVORIS ─────────────────────────

@@ -107,14 +107,28 @@ export default function DownloadAdGate({ video, videoId: propVideoId, title: pro
 
   const ready = seconds === 0 || seconds == null
 
-  // Génère l'URL de relai same-origin avec Content-Disposition pour forcer le téléchargement direct
+  const getExtForOption = (opt) =>
+    opt?.type === 'music' ? (opt.format === 'm4a' ? 'm4a' : 'mp3') : 'mp4'
+
+  // Résout l'URL finale same-origin (évite tout double-wrapping sur /download-file)
   const getFileDownloadUrl = (directUrl, customName = '') => {
     if (!directUrl) return ''
     const safeName = (customName || title || videoId)
       .replace(/[^\w\s.-]+/g, '_')
       .trim()
       .slice(0, 80)
-    const base = import.meta.env.VITE_API_URL || '/api'
+    const base = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '')
+
+    // Si l'URL est déjà un endpoint de notre API (/api/youtube/download-job/... ou /api/youtube/download/...)
+    if (directUrl.startsWith('/api/')) {
+      const resolved = base === '/api' ? directUrl : `${base}${directUrl.slice(4)}`
+      const sep = resolved.includes('?') ? '&' : '?'
+      return safeName ? `${resolved}${sep}name=${encodeURIComponent(safeName)}` : resolved
+    }
+    if (directUrl.startsWith(base + '/youtube/')) {
+      const sep = directUrl.includes('?') ? '&' : '?'
+      return safeName ? `${directUrl}${sep}name=${encodeURIComponent(safeName)}` : directUrl
+    }
     return `${base}/youtube/download-file?url=${encodeURIComponent(directUrl)}&name=${encodeURIComponent(safeName)}`
   }
 
@@ -154,52 +168,64 @@ export default function DownloadAdGate({ video, videoId: propVideoId, title: pro
     if (activeJob && (activeJob.status === 'init' || activeJob.status === 'converting')) return
 
     const jobKey = option.key
+    const ext = getExtForOption(option)
     setActiveJob({
       key: jobKey,
+      option,
       format: option.format,
+      ext,
       label: option.label,
       status: 'init',
-      progress: 10,
-      text: 'Initialisation de la conversion…',
+      progress: 8,
+      text: 'Initialisation du téléchargement…',
       downloadUrl: null,
+      filename: `${title}.${ext}`,
       error: '',
     })
 
     try {
-      const initRes = await youtubeApi.initDownload(videoId, option.format, option.quality)
-      if (!initRes || !initRes.progressUrl) {
+      const initRes = await youtubeApi.initDownload(videoId, option.format, option.quality, title)
+      const token = initRes?.jobId || initRes?.progressUrl
+      if (!initRes || !token) {
         throw new Error(initRes?.message || "Impossible d'initialiser le téléchargement.")
       }
 
-      const progressUrl = initRes.progressUrl
-
-      // Sondage régulier de l'état de conversion
+      // Sondage régulier de l'état de préparation sur notre serveur
       let attempts = 0
-      const maxAttempts = 35
+      let consecutiveErrors = 0
+      const maxAttempts = 150 // ~3 min max pour les vidéos HD longues
 
       if (pollTimerRef.current) clearInterval(pollTimerRef.current)
 
-      pollTimerRef.current = setInterval(async () => {
+      const pollOnce = async () => {
         attempts++
         try {
-          const p = await youtubeApi.downloadProgress(progressUrl)
-          const pVal = Number(p.progress) || 0
-          // Normalise la progression entre 10% et 95%
-          const pct = pVal >= 1000 ? 100 : Math.min(95, Math.max(15, Math.round(pVal / 10)))
+          const p = await youtubeApi.downloadProgress(token)
+          consecutiveErrors = 0
 
-          setActiveJob((prev) =>
-            prev && prev.key === jobKey
-              ? {
-                  ...prev,
-                  status: 'converting',
-                  progress: pct,
-                  text: p.text || 'Conversion en cours…',
-                }
-              : prev
-          )
-
-          if (p.downloadUrl) {
+          if (p.status === 'error') {
             clearInterval(pollTimerRef.current)
+            setActiveJob((prev) =>
+              prev && prev.key === jobKey
+                ? {
+                    ...prev,
+                    status: 'error',
+                    progress: 0,
+                    text: p.error || p.message || 'Échec de préparation du fichier.',
+                    error: p.error || p.message || 'Échec de préparation du fichier.',
+                    downloadUrl: null,
+                  }
+                : prev
+            )
+            return
+          }
+
+          const pVal = Number(p.progress) || 0
+          const pct = pVal >= 1000 ? 100 : Math.min(98, Math.max(10, Math.round(pVal / 10)))
+
+          if (p.status === 'done' && p.downloadUrl) {
+            clearInterval(pollTimerRef.current)
+            const finalFilename = p.filename || `${title}.${p.ext || ext}`
             setActiveJob((prev) =>
               prev && prev.key === jobKey
                 ? {
@@ -208,63 +234,77 @@ export default function DownloadAdGate({ video, videoId: propVideoId, title: pro
                     progress: 100,
                     text: 'Fichier prêt ! Téléchargement direct en cours…',
                     downloadUrl: p.downloadUrl,
+                    filename: finalFilename,
+                    error: '',
                   }
                 : prev
             )
-            // Lance immédiatement le téléchargement direct sur l'appareil
-            const ext = option.type === 'music' ? (option.format === 'm4a' ? 'm4a' : 'mp3') : 'mp4'
-            triggerNativeDownload(p.downloadUrl, `${title}.${ext}`)
-          } else if (attempts >= maxAttempts) {
-            clearInterval(pollTimerRef.current)
-            // Repli sur le lien direct de secours
-            const directUrl = youtubeApi.getDownloadUrl(videoId, option.format, option.quality)
-            setActiveJob((prev) =>
-              prev && prev.key === jobKey
-                ? {
-                    ...prev,
-                    status: 'done',
-                    progress: 100,
-                    text: 'Téléchargement direct prêt !',
-                    downloadUrl: directUrl,
-                  }
-                : prev
-            )
-            triggerNativeDownload(directUrl, `${title}.${option.format}`)
+            triggerNativeDownload(p.downloadUrl, finalFilename)
+            return
           }
-        } catch (err) {
+
+          setActiveJob((prev) =>
+            prev && prev.key === jobKey
+              ? {
+                  ...prev,
+                  status: 'converting',
+                  progress: pct,
+                  text: p.text || 'Préparation du fichier…',
+                }
+              : prev
+          )
+
           if (attempts >= maxAttempts) {
             clearInterval(pollTimerRef.current)
-            const directUrl = youtubeApi.getDownloadUrl(videoId, option.format, option.quality)
             setActiveJob((prev) =>
               prev && prev.key === jobKey
                 ? {
                     ...prev,
-                    status: 'done',
-                    progress: 100,
-                    downloadUrl: directUrl,
-                    text: 'Téléchargement direct disponible.',
+                    status: 'error',
+                    progress: 0,
+                    text: 'Délai dépassé pour ce format. Essayez 360p ou un format Audio (M4A/MP3).',
+                    error: 'Délai dépassé pour ce format.',
                   }
                 : prev
             )
-            triggerNativeDownload(directUrl, `${title}.${option.format}`)
+          }
+        } catch (err) {
+          consecutiveErrors++
+          if (consecutiveErrors >= 5 || attempts >= maxAttempts) {
+            clearInterval(pollTimerRef.current)
+            setActiveJob((prev) =>
+              prev && prev.key === jobKey
+                ? {
+                    ...prev,
+                    status: 'error',
+                    progress: 0,
+                    text: err?.message || 'Connexion perdue pendant la préparation. Veuillez réessayer.',
+                    error: err?.message || 'Erreur réseau',
+                  }
+                : prev
+            )
           }
         }
-      }, 1200)
+      }
+
+      // Premier sondage rapide après 500 ms (les flux directs M4A/360p sont prêts quasi instantanément)
+      setTimeout(pollOnce, 500)
+      pollTimerRef.current = setInterval(pollOnce, 1200)
     } catch (e) {
       if (pollTimerRef.current) clearInterval(pollTimerRef.current)
-      // Repli immédiat : lien direct
-      const directUrl = youtubeApi.getDownloadUrl(videoId, option.format, option.quality)
       setActiveJob({
         key: jobKey,
+        option,
         format: option.format,
+        ext,
         label: option.label,
-        status: 'done',
-        progress: 100,
-        text: 'Téléchargement direct prêt !',
-        downloadUrl: directUrl,
-        error: '',
+        status: 'error',
+        progress: 0,
+        text: e?.message || "Impossible de lancer le téléchargement. Veuillez réessayer.",
+        downloadUrl: null,
+        filename: `${title}.${ext}`,
+        error: e?.message || 'Erreur',
       })
-      triggerNativeDownload(directUrl, `${title}.${option.format}`)
     }
   }
 
@@ -460,39 +500,64 @@ export default function DownloadAdGate({ video, videoId: propVideoId, title: pro
 
         {/* ÉTAT DE CONVERSION / TÉLÉCHARGEMENT ACTIF */}
         {activeJob && (
-          <div className="mx-4 sm:mx-5 mt-4 p-3.5 bg-red-50/80 border border-red-200 rounded-2xl">
+          <div className={`mx-4 sm:mx-5 mt-4 p-3.5 rounded-2xl border ${
+            activeJob.status === 'error'
+              ? 'bg-red-50 border-red-300'
+              : activeJob.status === 'done'
+                ? 'bg-emerald-50/70 border-emerald-200'
+                : 'bg-red-50/80 border-red-200'
+          }`}>
             <div className="flex items-center justify-between mb-1.5">
-              <span className="text-xs font-bold text-red-900 flex items-center gap-1.5">
+              <span className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
                 {activeJob.status === 'done' ? (
                   <CheckCircle2 size={15} className="text-green-600" />
+                ) : activeJob.status === 'error' ? (
+                  <AlertTriangle size={15} className="text-red-600" />
                 ) : (
                   <Loader2 size={15} className="animate-spin text-red-600" />
                 )}
                 {activeJob.label}
               </span>
-              <span className="text-xs font-bold text-red-700">{activeJob.progress}%</span>
+              {activeJob.status !== 'error' && (
+                <span className="text-xs font-bold text-red-700">{activeJob.progress}%</span>
+              )}
             </div>
 
-            {/* Barre de progression animée */}
-            <div className="w-full bg-red-200/70 h-2 rounded-full overflow-hidden">
-              <div
-                className={`h-full transition-all duration-300 rounded-full ${
-                  activeJob.status === 'done' ? 'bg-green-600' : 'bg-red-600'
-                }`}
-                style={{ width: `${activeJob.progress}%` }}
-              />
-            </div>
+            {activeJob.status !== 'error' && (
+              <div className="w-full bg-red-200/70 h-2 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 rounded-full ${
+                    activeJob.status === 'done' ? 'bg-green-600' : 'bg-red-600'
+                  }`}
+                  style={{ width: `${activeJob.progress}%` }}
+                />
+              </div>
+            )}
 
-            <p className="text-[11px] text-gray-700 mt-2 font-medium">{activeJob.text}</p>
+            <p className={`text-[11px] mt-2 font-medium ${activeJob.status === 'error' ? 'text-red-700' : 'text-gray-700'}`}>
+              {activeJob.text}
+            </p>
+
+            {activeJob.status === 'error' && activeJob.option && (
+              <div className="mt-2.5 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => handleSelectFormat(activeJob.option)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
+                >
+                  <RefreshCw size={12} /> Réessayer
+                </button>
+              </div>
+            )}
 
             {activeJob.downloadUrl && (
-              <div className="mt-3 pt-3 border-t border-red-200/60 space-y-2.5">
+              <div className="mt-3 pt-3 border-t border-emerald-200/70 space-y-2.5">
                 <a
                   href={getFileDownloadUrl(
                     activeJob.downloadUrl,
-                    `${title}.${activeJob.format === 'm4a' ? 'm4a' : activeJob.format === 'mp3' ? 'mp3' : 'mp4'}`
+                    activeJob.filename || `${title}.${activeJob.ext || 'mp4'}`
                   )}
-                  download={`${title}.${activeJob.format === 'm4a' ? 'm4a' : activeJob.format === 'mp3' ? 'mp3' : 'mp4'}`}
+                  download={activeJob.filename || `${title}.${activeJob.ext || 'mp4'}`}
                   className="w-full py-2.5 px-4 bg-gradient-to-r from-emerald-600 to-green-600 hover:from-emerald-700 hover:to-green-700 text-white font-bold rounded-xl shadow-sm flex items-center justify-center gap-2 text-xs transition-all active:scale-[0.98]"
                 >
                   <ArrowDownToLine size={16} />
@@ -504,7 +569,7 @@ export default function DownloadAdGate({ video, videoId: propVideoId, title: pro
                   </span>
                   <button
                     type="button"
-                    onClick={() => triggerNativeDownload(activeJob.downloadUrl, `${title}.${activeJob.format}`)}
+                    onClick={() => triggerNativeDownload(activeJob.downloadUrl, activeJob.filename || `${title}.${activeJob.ext || 'mp4'}`)}
                     className="inline-flex items-center gap-1 text-red-600 hover:text-red-700 font-bold underline"
                   >
                     <RefreshCw size={11} /> Relancer si besoin

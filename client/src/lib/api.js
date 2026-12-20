@@ -525,9 +525,9 @@ export const youtubeApi = {
   share: (payload) => api.post('/youtube/share', payload),
   // Réglages publicité/téléchargement (non secrets) pour le « gate » AdSense avant download.
   adConfig: () => api.get('/youtube/ad-config'),
-  // Téléchargement multi-format (SnapTube Engine)
-  initDownload: (videoId, format = '720', quality = '') =>
-    api.post('/youtube/download/init', { videoId, format, quality }),
+  // Téléchargement multi-format (moteur autonome KATDTUBE)
+  initDownload: (videoId, format = '720', quality = '', title = '') =>
+    api.post('/youtube/download/init', { videoId, format, quality, title }),
   downloadProgress: (progressUrl) =>
     api.get(`/youtube/download/progress?url=${encodeURIComponent(progressUrl)}`),
   getDownloadUrl: (videoId, format = '720', quality = '') => {
