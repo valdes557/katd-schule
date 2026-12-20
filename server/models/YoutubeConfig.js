@@ -13,6 +13,11 @@ const youtubeConfigSchema = new mongoose.Schema(
     // Téléchargement des vidéos + publicité AdSense / AdMob (monétisation).
     // Aucune donnée secrète ici : les identifiants d'annonces figurent dans le client.
     downloadEnabled: { type: Boolean, default: true }, // autorise le téléchargement des vidéos
+    // Paramètres chiffrés anti-blocage VPS (HTTP 403 / LOGIN_REQUIRED YouTube sur IP datacenter)
+    downloadApiKey: { type: String, default: '' },     // CHIFFRÉ : clé API video-download-api.com (loader.to)
+    youtubeCookie: { type: String, default: '' },      // CHIFFRÉ : en-tête Cookie YouTube (contourne anti-bot)
+    downloadProxyUrl: { type: String, default: '' },   // CHIFFRÉ : proxy HTTP résidentiel (http://user:pass@host:port)
+    cobaltApiUrl: { type: String, default: '' },       // URL Cobalt auto-hébergé (ex. http://127.0.0.1:9000)
     adsenseClient: { type: String, default: '' },       // ex. "ca-pub-1234567890123456"
     adSlot: { type: String, default: '' },              // ID du bloc d'annonce AdSense
     adCountdown: { type: Number, default: 5 },          // secondes de pub avant le téléchargement

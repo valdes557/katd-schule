@@ -182,7 +182,8 @@ router.get('/download-job/:jobId', async (req, res) => {
         req,
         res,
         job.mimeType,
-        safeFilename
+        safeFilename,
+        { simple: !!job.proxySimple, proxyUrl: job.proxyUrlProxy || '' }
       )
       return
     }

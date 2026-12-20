@@ -1906,6 +1906,10 @@ function YoutubeKeyPanel() {
   const [adsenseClient, setAdsenseClient] = useState('')
   const [adSlot, setAdSlot] = useState('')
   const [adCountdown, setAdCountdown] = useState(5)
+  const [downloadApiKey, setDownloadApiKey] = useState('')
+  const [youtubeCookie, setYoutubeCookie] = useState('')
+  const [downloadProxyUrl, setDownloadProxyUrl] = useState('')
+  const [cobaltApiUrl, setCobaltApiUrl] = useState('')
   const [saving, setSaving] = useState(false)
   const [msg, setMsg] = useState('')
 
@@ -1918,14 +1922,24 @@ function YoutubeKeyPanel() {
     setAdsenseClient(r.adsenseClient || '')
     setAdSlot(r.adSlot || '')
     setAdCountdown(r.adCountdown ?? 5)
+    setCobaltApiUrl(r.cobaltApiUrl || '')
   }).catch(() => {})
   useEffect(() => { load() }, [])
 
-  const save = async () => {
+  const save = async (extra = {}) => {
     setSaving(true); setMsg('')
     try {
-      await walletAdminApi.updateYoutube({ apiKey: apiKey || undefined, cacheTtl, maxSearchLen, enabled, downloadEnabled, adsenseClient, adSlot, adCountdown })
-      setApiKey(''); setMsg('Configuration YouTube enregistrée ✅'); await load()
+      await walletAdminApi.updateYoutube({
+        apiKey: apiKey || undefined,
+        cacheTtl, maxSearchLen, enabled, downloadEnabled, adsenseClient, adSlot, adCountdown,
+        downloadApiKey: downloadApiKey || undefined,
+        youtubeCookie: youtubeCookie || undefined,
+        downloadProxyUrl: downloadProxyUrl || undefined,
+        cobaltApiUrl,
+        ...extra,
+      })
+      setApiKey(''); setDownloadApiKey(''); setYoutubeCookie(''); setDownloadProxyUrl('')
+      setMsg('Configuration YouTube enregistrée ✅'); await load()
     } catch (e) { setMsg(e.message || 'Erreur') }
     setSaving(false)
   }
@@ -1976,8 +1990,86 @@ function YoutubeKeyPanel() {
         </div>
       </div>
 
+      {/* Moteur de téléchargement KATDTUBE — Anti-blocage VPS (HTTP 403 / LOGIN_REQUIRED) */}
+      <div className="border-t border-gray-100 pt-3 mb-4 space-y-2.5">
+        <h4 className="text-xs font-bold text-gray-800">Moteur de téléchargement KATDTUBE (anti-blocage VPS)</h4>
+        <p className="text-[11px] text-gray-500">
+          YouTube bloque fréquemment les adresses IP de serveur VPS (erreur 403 / anti-bot). Renseignez <b>au moins une</b> des options ci-dessous
+          pour garantir des téléchargements 100 % fiables (toutes les valeurs sensibles sont chiffrées en base) :
+        </p>
+
+        <div>
+          <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
+            <span>
+              1. Clé API <span className="font-mono">video-download-api.com</span> (recommandé, rapide sur VPS)
+              {state?.downloadApiKeyConfigured && (
+                <span className="ml-1.5 text-green-600 font-semibold">• configurée ({state.downloadApiKeyMasked})</span>
+              )}
+            </span>
+            {state?.downloadApiKeyConfigured && (
+              <button type="button" onClick={() => save({ clearDownloadApiKey: true })} className="text-[11px] text-red-600 hover:underline">Effacer</button>
+            )}
+          </div>
+          <input
+            value={downloadApiKey}
+            onChange={(e) => setDownloadApiKey(e.target.value)}
+            type="password"
+            placeholder="Collez votre clé API video-download-api.com…"
+            className="w-full text-sm border border-gray-200 rounded-lg px-3 py-1.5"
+          />
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
+            <span>
+              2. Cookie de session YouTube (gratuit — contourne « Sign in to confirm you're not a bot »)
+              {state?.youtubeCookieConfigured && <span className="ml-1.5 text-green-600 font-semibold">• configuré</span>}
+            </span>
+            {state?.youtubeCookieConfigured && (
+              <button type="button" onClick={() => save({ clearYoutubeCookie: true })} className="text-[11px] text-red-600 hover:underline">Effacer</button>
+            )}
+          </div>
+          <input
+            value={youtubeCookie}
+            onChange={(e) => setYoutubeCookie(e.target.value)}
+            type="password"
+            placeholder="VISITOR_INFO1_LIVE=…; SID=…; HSID=…; SSID=…; SAPISID=…"
+            className="w-full text-sm border border-gray-200 rounded-lg px-3 py-1.5"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
+              <span>
+                3. Proxy HTTP résidentiel (optionnel)
+                {state?.downloadProxyConfigured && <span className="ml-1 text-green-600 font-semibold">• actif</span>}
+              </span>
+              {state?.downloadProxyConfigured && (
+                <button type="button" onClick={() => save({ clearDownloadProxy: true })} className="text-[11px] text-red-600 hover:underline">Effacer</button>
+              )}
+            </div>
+            <input
+              value={downloadProxyUrl}
+              onChange={(e) => setDownloadProxyUrl(e.target.value)}
+              type="password"
+              placeholder="http://user:pass@proxy:port"
+              className="w-full text-sm border border-gray-200 rounded-lg px-2 py-1.5"
+            />
+          </div>
+          <label className="text-xs text-gray-500">4. URL Cobalt auto-hébergé (optionnel)
+            <input
+              value={cobaltApiUrl}
+              onChange={(e) => setCobaltApiUrl(e.target.value)}
+              placeholder="http://127.0.0.1:9000"
+              className="mt-1 w-full text-sm border border-gray-200 rounded-lg px-2 py-1.5"
+            />
+          </label>
+        </div>
+      </div>
+
       <div className="flex items-center gap-3">
-        <button onClick={save} disabled={saving} className="bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold rounded-lg px-5 py-2 disabled:opacity-50">
+        <button onClick={() => save()} disabled={saving} className="bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold rounded-lg px-5 py-2 disabled:opacity-50">
           {saving ? 'Enregistrement…' : 'Enregistrer'}
         </button>
         {msg && <span className="text-xs text-gray-600">{msg}</span>}

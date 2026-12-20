@@ -754,6 +754,12 @@ router.get('/youtube', protect, superAdminOnly, async (req, res) => {
     const envKey = process.env.YOUTUBE_API_KEY || ''
     const dbKey = cfg ? (decrypt(cfg.apiKey) || '') : ''
     const effective = dbKey || envKey
+
+    const dlApiKey = (cfg ? decrypt(cfg.downloadApiKey) : '') || process.env.YOUTUBE_DOWNLOAD_API_KEY || process.env.LOADER_API_KEY || ''
+    const ytCookie = (cfg ? decrypt(cfg.youtubeCookie) : '') || process.env.YOUTUBE_COOKIE || ''
+    const dlProxy = (cfg ? decrypt(cfg.downloadProxyUrl) : '') || process.env.YOUTUBE_PROXY_URL || ''
+    const cobaltUrl = (cfg && cfg.cobaltApiUrl) || process.env.COBALT_API_URL || ''
+
     res.json({
       success: true,
       configured: !!effective,
@@ -767,6 +773,12 @@ router.get('/youtube', protect, superAdminOnly, async (req, res) => {
       adsenseClient: cfg ? (cfg.adsenseClient || '') : '',
       adSlot: cfg ? (cfg.adSlot || '') : '',
       adCountdown: cfg && cfg.adCountdown != null ? cfg.adCountdown : 5,
+      // Moteur de téléchargement anti-blocage VPS (secrets toujours masqués)
+      downloadApiKeyConfigured: !!dlApiKey,
+      downloadApiKeyMasked: mask(dlApiKey),
+      youtubeCookieConfigured: !!ytCookie,
+      downloadProxyConfigured: !!dlProxy,
+      cobaltApiUrl: cobaltUrl,
     })
   } catch (err) { res.status(500).json({ message: err.message }) }
 })
@@ -774,7 +786,10 @@ router.get('/youtube', protect, superAdminOnly, async (req, res) => {
 // PUT /api/admin/youtube — colle/met à jour la clé (CHIFFRÉE) + réglages. Insertion directe.
 router.put('/youtube', protect, superAdminOnly, async (req, res) => {
   try {
-    const { apiKey, cacheTtl, maxSearchLen, enabled, downloadEnabled, adsenseClient, adSlot, adCountdown } = req.body
+    const {
+      apiKey, cacheTtl, maxSearchLen, enabled, downloadEnabled, adsenseClient, adSlot, adCountdown,
+      downloadApiKey, clearDownloadApiKey, youtubeCookie, clearYoutubeCookie, downloadProxyUrl, clearDownloadProxy, cobaltApiUrl,
+    } = req.body
     let cfg = await YoutubeConfig.findOne({ singleton: 'youtube' })
     if (!cfg) cfg = new YoutubeConfig({ singleton: 'youtube' })
     if (apiKey !== undefined && String(apiKey).trim() !== '') cfg.apiKey = encrypt(String(apiKey).trim())
@@ -786,8 +801,18 @@ router.put('/youtube', protect, superAdminOnly, async (req, res) => {
     if (adsenseClient !== undefined) cfg.adsenseClient = String(adsenseClient).trim()
     if (adSlot !== undefined) cfg.adSlot = String(adSlot).trim()
     if (adCountdown !== undefined) cfg.adCountdown = Math.min(30, Math.max(0, Number(adCountdown) || 0))
+    // Paramètres moteur téléchargement anti-blocage VPS (chiffrés)
+    if (clearDownloadApiKey) cfg.downloadApiKey = ''
+    else if (downloadApiKey !== undefined && String(downloadApiKey).trim() !== '') cfg.downloadApiKey = encrypt(String(downloadApiKey).trim())
+    if (clearYoutubeCookie) cfg.youtubeCookie = ''
+    else if (youtubeCookie !== undefined && String(youtubeCookie).trim() !== '') cfg.youtubeCookie = encrypt(String(youtubeCookie).trim())
+    if (clearDownloadProxy) cfg.downloadProxyUrl = ''
+    else if (downloadProxyUrl !== undefined && String(downloadProxyUrl).trim() !== '') cfg.downloadProxyUrl = encrypt(String(downloadProxyUrl).trim())
+    if (cobaltApiUrl !== undefined) cfg.cobaltApiUrl = String(cobaltApiUrl).trim().replace(/\/+$/, '')
+
     cfg.updatedBy = req.user._id
     await cfg.save()
+    try { require('../services/youtubeDownloadService').invalidateConfigCache() } catch (_) {}
     res.json({ success: true, message: 'Configuration YouTube enregistrée' })
   } catch (err) { res.status(500).json({ message: err.message }) }
 })
