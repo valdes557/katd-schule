@@ -54,6 +54,38 @@ function invalidateConfigCache() {
   visitorCache = { ts: 0, value: '' }
 }
 
+// Extrait automatiquement le Cookie YouTube même si l'admin colle une commande cURL complète (bash ou cmd)
+// ou un fichier cookies.txt Netscape.
+function extractCookieFromInput(raw) {
+  let s = String(raw || '').trim()
+  if (!s) return ''
+  // Dé-échappe les carets Windows cmd (^" ^& ^; etc.) si cURL (cmd)
+  if (/^curl\s+/i.test(s)) {
+    const unescaped = s.replace(/\^\r?\n/g, ' ').replace(/\^([&|<>^"%])/g, '$1').replace(/\\\r?\n/g, ' ')
+    // 1. -b '...' / -b "..." / --cookie '...' / --cookie "..."
+    const mFlag = unescaped.match(/(?:^|\s)(?:-b|--cookie)\s+(?:'([^']+)'|"([^"]+)")/i)
+    if (mFlag) return (mFlag[1] || mFlag[2] || '').trim()
+    // 2. -H 'cookie: ...' / -H "cookie: ..."
+    const mHdr = unescaped.match(/-H\s+(?:'cookie:\s*([^']+)'|"cookie:\s*([^"]+)")/i)
+    if (mHdr) return (mHdr[1] || mHdr[2] || '').trim()
+  }
+  // Format Netscape cookies.txt (7 colonnes séparées par des tabulations)
+  if (s.includes('\t') && /youtube\.com/i.test(s)) {
+    const pairs = []
+    for (const line of s.split(/\r?\n/)) {
+      if (!line || line.startsWith('#')) continue
+      const cols = line.split('\t')
+      if (cols.length >= 7 && /youtube\.com/i.test(cols[0]) && cols[5]) {
+        pairs.push(`${cols[5].trim()}=${cols[6].trim()}`)
+      }
+    }
+    if (pairs.length) return pairs.join('; ')
+  }
+  // En-tête brut "cookie: VISITOR_INFO1_LIVE=..."
+  s = s.replace(/^cookie:\s*/i, '').trim()
+  return s
+}
+
 async function resolveDownloadConfig() {
   if (dlCfgCache.data && Date.now() - dlCfgCache.ts < 15000) return dlCfgCache.data
   let downloadApiKey = ''
@@ -76,7 +108,7 @@ async function resolveDownloadConfig() {
 
   const data = {
     downloadApiKey: downloadApiKey.trim(),
-    youtubeCookie: youtubeCookie.trim(),
+    youtubeCookie: extractCookieFromInput(youtubeCookie),
     downloadProxyUrl: downloadProxyUrl.trim(),
     cobaltApiUrl: cobaltApiUrl.trim().replace(/\/+$/, ''),
   }
@@ -1182,6 +1214,7 @@ async function streamProxyRanged(url, ua, expectedLength, req, res, mimeType, fi
 module.exports = {
   normalizeDownloadFormat,
   sanitizeFilename,
+  extractCookieFromInput,
   startDownloadJob,
   getJobStatus,
   getJobInternal,

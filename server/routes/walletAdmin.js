@@ -805,7 +805,12 @@ router.put('/youtube', protect, superAdminOnly, async (req, res) => {
     if (clearDownloadApiKey) cfg.downloadApiKey = ''
     else if (downloadApiKey !== undefined && String(downloadApiKey).trim() !== '') cfg.downloadApiKey = encrypt(String(downloadApiKey).trim())
     if (clearYoutubeCookie) cfg.youtubeCookie = ''
-    else if (youtubeCookie !== undefined && String(youtubeCookie).trim() !== '') cfg.youtubeCookie = encrypt(String(youtubeCookie).trim())
+    else if (youtubeCookie !== undefined && String(youtubeCookie).trim() !== '') {
+      const { extractCookieFromInput } = require('../services/youtubeDownloadService')
+      const cleanedCookie = extractCookieFromInput(String(youtubeCookie).trim())
+      if (!cleanedCookie) return res.status(400).json({ message: 'Aucun cookie valide détecté dans le texte collé (vérifiez que la commande cURL contient bien -b ou Cookie).' })
+      cfg.youtubeCookie = encrypt(cleanedCookie)
+    }
     if (clearDownloadProxy) cfg.downloadProxyUrl = ''
     else if (downloadProxyUrl !== undefined && String(downloadProxyUrl).trim() !== '') cfg.downloadProxyUrl = encrypt(String(downloadProxyUrl).trim())
     if (cobaltApiUrl !== undefined) cfg.cobaltApiUrl = String(cobaltApiUrl).trim().replace(/\/+$/, '')
