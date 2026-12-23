@@ -1990,18 +1990,18 @@ function YoutubeKeyPanel() {
         </div>
       </div>
 
-      {/* Moteur de téléchargement KATDTUBE — Anti-blocage VPS (HTTP 403 / LOGIN_REQUIRED) */}
+      {/* Moteur de téléchargement KATDTUBE — Anti-blocage hébergeur (HTTP 403 / anti-bot YouTube) */}
       <div className="border-t border-gray-100 pt-3 mb-4 space-y-2.5">
-        <h4 className="text-xs font-bold text-gray-800">Moteur de téléchargement KATDTUBE (anti-blocage VPS)</h4>
+        <h4 className="text-xs font-bold text-gray-800">Moteur de téléchargement KATDTUBE (anti-blocage YouTube)</h4>
         <p className="text-[11px] text-gray-500">
-          YouTube bloque fréquemment les adresses IP de serveur VPS (erreur 403 / anti-bot). Renseignez <b>au moins une</b> des options ci-dessous
-          pour garantir des téléchargements 100 % fiables (toutes les valeurs sensibles sont chiffrées en base) :
+          YouTube bloque les téléchargements directs depuis les serveurs d'hébergement mutualisé cPanel (erreur 403 / anti-bot).
+          Renseignez <b>une seule</b> des options ci-dessous pour activer des téléchargements 100 % fiables sur votre hébergement (valeurs chiffrées en base) :
         </p>
 
         <div>
           <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
             <span>
-              1. Clé API <span className="font-mono">video-download-api.com</span> (recommandé, rapide sur VPS)
+              1. Clé API <span className="font-mono">video-download-api.com</span> (recommandé — tous formats MP3/M4A/360p à 1080p HD sans FFmpeg)
               {state?.downloadApiKeyConfigured && (
                 <span className="ml-1.5 text-green-600 font-semibold">• configurée ({state.downloadApiKeyMasked})</span>
               )}
@@ -2022,7 +2022,7 @@ function YoutubeKeyPanel() {
         <div>
           <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
             <span>
-              2. Cookie de session YouTube (gratuit — contourne « Sign in to confirm you're not a bot »)
+              2. Cookie de session YouTube (gratuit — contourne le blocage anti-bot de l'hébergeur)
               {state?.youtubeCookieConfigured && <span className="ml-1.5 text-green-600 font-semibold">• configuré</span>}
             </span>
             {state?.youtubeCookieConfigured && (
@@ -2038,33 +2038,23 @@ function YoutubeKeyPanel() {
           />
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
-              <span>
-                3. Proxy HTTP résidentiel (optionnel)
-                {state?.downloadProxyConfigured && <span className="ml-1 text-green-600 font-semibold">• actif</span>}
-              </span>
-              {state?.downloadProxyConfigured && (
-                <button type="button" onClick={() => save({ clearDownloadProxy: true })} className="text-[11px] text-red-600 hover:underline">Effacer</button>
-              )}
-            </div>
-            <input
-              value={downloadProxyUrl}
-              onChange={(e) => setDownloadProxyUrl(e.target.value)}
-              type="password"
-              placeholder="http://user:pass@proxy:port"
-              className="w-full text-sm border border-gray-200 rounded-lg px-2 py-1.5"
-            />
+        <div>
+          <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
+            <span>
+              3. Proxy HTTP résidentiel (optionnel)
+              {state?.downloadProxyConfigured && <span className="ml-1 text-green-600 font-semibold">• actif</span>}
+            </span>
+            {state?.downloadProxyConfigured && (
+              <button type="button" onClick={() => save({ clearDownloadProxy: true })} className="text-[11px] text-red-600 hover:underline">Effacer</button>
+            )}
           </div>
-          <label className="text-xs text-gray-500">4. URL Cobalt auto-hébergé (optionnel)
-            <input
-              value={cobaltApiUrl}
-              onChange={(e) => setCobaltApiUrl(e.target.value)}
-              placeholder="http://127.0.0.1:9000"
-              className="mt-1 w-full text-sm border border-gray-200 rounded-lg px-2 py-1.5"
-            />
-          </label>
+          <input
+            value={downloadProxyUrl}
+            onChange={(e) => setDownloadProxyUrl(e.target.value)}
+            type="password"
+            placeholder="http://user:pass@proxy:port"
+            className="w-full text-sm border border-gray-200 rounded-lg px-2 py-1.5"
+          />
         </div>
       </div>
 

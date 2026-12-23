@@ -84,19 +84,19 @@ async function resolveDownloadConfig() {
   return data
 }
 
-// ── Résolution binaire FFmpeg (ffmpeg-static prioritaire, repli ffmpeg système) ──
-let cachedFfmpegPath = null
+// ── Détection de FFmpeg système (optionnel sur hébergement mutualisé cPanel) ──
+let ffmpegAvailable = null
+function checkSystemFfmpeg() {
+  if (ffmpegAvailable !== null) return Promise.resolve(ffmpegAvailable)
+  return new Promise((resolve) => {
+    execFile('ffmpeg', ['-version'], { timeout: 3000 }, (err) => {
+      ffmpegAvailable = !err
+      resolve(ffmpegAvailable)
+    })
+  })
+}
 function resolveFfmpegPath() {
-  if (cachedFfmpegPath) return cachedFfmpegPath
-  try {
-    const p = require('ffmpeg-static')
-    if (p && fs.existsSync(p)) {
-      cachedFfmpegPath = p
-      return p
-    }
-  } catch (_) {}
-  cachedFfmpegPath = 'ffmpeg'
-  return cachedFfmpegPath
+  return 'ffmpeg'
 }
 
 // ── Dossier temporaire + nettoyage automatique (protège le disque VPS) ──
@@ -313,7 +313,7 @@ function pickBestVideo(adaptiveFormats, targetHeight, maxBytes = MAX_DOWNLOAD_BY
   return filterPool(allVids)
 }
 
-async function selectFromStreamingData(sd, title, durationSec, clientType, ua, player, spec, proxyUrl) {
+async function selectFromStreamingData(sd, title, durationSec, clientType, ua, player, spec, proxyUrl, hasFfmpeg = false) {
   const formats = (sd.formats || []).map(normalizeRawFormat)
   const adaptiveFormats = (sd.adaptive_formats || sd.adaptiveFormats || []).map(normalizeRawFormat)
 
@@ -321,8 +321,10 @@ async function selectFromStreamingData(sd, title, durationSec, clientType, ua, p
     const audioFmt = pickBestAudio(adaptiveFormats, false)
     const audioUrl = await resolveFormatUrl(audioFmt, player)
     if (audioUrl && await probeStreamUrl(audioUrl, ua, proxyUrl)) {
+      const wantConvert = spec.fmt === 'mp3' && hasFfmpeg
       return {
-        mode: spec.fmt === 'm4a' && String(audioFmt.mime_type || '').includes('audio/mp4') ? 'direct' : 'audio_convert',
+        mode: wantConvert ? 'audio_convert' : 'direct',
+        actualExt: wantConvert ? 'mp3' : (String(audioFmt.mime_type || '').includes('webm') ? 'webm' : 'm4a'),
         clientType,
         ua,
         title,
@@ -335,12 +337,14 @@ async function selectFromStreamingData(sd, title, durationSec, clientType, ua, p
     return null
   }
 
-  if (spec.fmt === '360' && formats.length > 0) {
+  // Sans FFmpeg (hébergement mutualisé cPanel) ou en 360p : flux progressif MP4 audio+vidéo direct prioritaire
+  if ((spec.fmt === '360' || !hasFfmpeg) && formats.length > 0) {
     const prog = formats.find((f) => String(f.mime_type || '').startsWith('video/mp4')) || formats[0]
     const progUrl = await resolveFormatUrl(prog, player)
     if (progUrl && await probeStreamUrl(progUrl, ua, proxyUrl)) {
       return {
         mode: 'direct',
+        actualExt: 'mp4',
         clientType,
         ua,
         title,
@@ -352,62 +356,66 @@ async function selectFromStreamingData(sd, title, durationSec, clientType, ua, p
     }
   }
 
-  const audioFmt = pickBestAudio(adaptiveFormats, false)
-  const audioSize = audioFmt?.content_length || 0
-  const videoBudget = Math.max(30 * 1024 * 1024, MAX_DOWNLOAD_BYTES - audioSize)
-  const videoFmt = pickBestVideo(adaptiveFormats, spec.height, videoBudget)
+  if (hasFfmpeg) {
+    const audioFmt = pickBestAudio(adaptiveFormats, false)
+    const audioSize = audioFmt?.content_length || 0
+    const videoBudget = Math.max(30 * 1024 * 1024, MAX_DOWNLOAD_BYTES - audioSize)
+    const videoFmt = pickBestVideo(adaptiveFormats, spec.height, videoBudget)
 
-  const [videoUrl, audioUrl] = await Promise.all([
-    resolveFormatUrl(videoFmt, player),
-    resolveFormatUrl(audioFmt, player),
-  ])
-
-  if (videoUrl && audioUrl) {
-    const [vOk, aOk] = await Promise.all([
-      probeStreamUrl(videoUrl, ua, proxyUrl),
-      probeStreamUrl(audioUrl, ua, proxyUrl),
+    const [videoUrl, audioUrl] = await Promise.all([
+      resolveFormatUrl(videoFmt, player),
+      resolveFormatUrl(audioFmt, player),
     ])
-    if (vOk && aOk) {
-      const totalBytes = (videoFmt.content_length || 0) + audioSize
-      if (totalBytes > MAX_DOWNLOAD_BYTES) {
-        const smallAudio = pickBestAudio(adaptiveFormats, true)
-        const smallVid = pickBestVideo(adaptiveFormats, 360, MAX_DOWNLOAD_BYTES)
-        const [svUrl, saUrl] = await Promise.all([
-          resolveFormatUrl(smallVid, player),
-          resolveFormatUrl(smallAudio, player),
-        ])
-        const smallTotal = (smallVid?.content_length || 0) + (smallAudio?.content_length || 0)
-        if (svUrl && saUrl && smallTotal <= MAX_DOWNLOAD_BYTES && await probeStreamUrl(svUrl, ua, proxyUrl)) {
-          return {
-            mode: 'mux',
-            clientType,
-            ua,
-            title,
-            durationSec,
-            videoUrl: svUrl,
-            videoLength: smallVid.content_length || 0,
-            videoMime: (smallVid.mime_type || 'video/mp4').split(';')[0],
-            audioUrl: saUrl,
-            audioLength: smallAudio.content_length || 0,
-            audioMime: (smallAudio.mime_type || 'audio/mp4').split(';')[0],
-            resolvedQuality: smallVid.quality_label || '360p',
+
+    if (videoUrl && audioUrl) {
+      const [vOk, aOk] = await Promise.all([
+        probeStreamUrl(videoUrl, ua, proxyUrl),
+        probeStreamUrl(audioUrl, ua, proxyUrl),
+      ])
+      if (vOk && aOk) {
+        const totalBytes = (videoFmt.content_length || 0) + audioSize
+        if (totalBytes > MAX_DOWNLOAD_BYTES) {
+          const smallAudio = pickBestAudio(adaptiveFormats, true)
+          const smallVid = pickBestVideo(adaptiveFormats, 360, MAX_DOWNLOAD_BYTES)
+          const [svUrl, saUrl] = await Promise.all([
+            resolveFormatUrl(smallVid, player),
+            resolveFormatUrl(smallAudio, player),
+          ])
+          const smallTotal = (smallVid?.content_length || 0) + (smallAudio?.content_length || 0)
+          if (svUrl && saUrl && smallTotal <= MAX_DOWNLOAD_BYTES && await probeStreamUrl(svUrl, ua, proxyUrl)) {
+            return {
+              mode: 'mux',
+              actualExt: 'mp4',
+              clientType,
+              ua,
+              title,
+              durationSec,
+              videoUrl: svUrl,
+              videoLength: smallVid.content_length || 0,
+              videoMime: (smallVid.mime_type || 'video/mp4').split(';')[0],
+              audioUrl: saUrl,
+              audioLength: smallAudio.content_length || 0,
+              audioMime: (smallAudio.mime_type || 'audio/mp4').split(';')[0],
+              resolvedQuality: smallVid.quality_label || '360p',
+            }
           }
+          throw new Error('Cette vidéo est trop volumineuse (> 280 Mo) dans ce format. Choisissez 360p ou un format Audio (M4A/MP3).')
         }
-        throw new Error('Cette vidéo est trop volumineuse (> 280 Mo) dans ce format. Choisissez 360p ou un format Audio (M4A/MP3).')
-      }
-      return {
-        mode: 'mux',
-        clientType,
-        ua,
-        title,
-        durationSec,
-        videoUrl,
-        videoLength: videoFmt.content_length || 0,
-        videoMime: (videoFmt.mime_type || 'video/mp4').split(';')[0],
-        audioUrl,
-        audioLength: audioSize,
-        audioMime: (audioFmt.mime_type || 'audio/mp4').split(';')[0],
-        resolvedQuality: videoFmt.quality_label || `${spec.height}p`,
+        return {
+          mode: 'mux',
+          actualExt: 'mp4',
+          clientType,
+          ua,
+          title,
+          durationSec,
+          videoUrl,
+          videoLength: videoFmt.content_length || 0,
+          videoMime: (videoFmt.mime_type || 'video/mp4').split(';')[0],
+          audioUrl,
+          audioLength: audioSize,
+          audioMime: (audioFmt.mime_type || 'audio/mp4').split(';')[0],
+          resolvedQuality: videoFmt.quality_label || `${spec.height}p`,
+        }
       }
     }
   }
@@ -418,6 +426,7 @@ async function selectFromStreamingData(sd, title, durationSec, clientType, ua, p
     if (progUrl && await probeStreamUrl(progUrl, ua, proxyUrl)) {
       return {
         mode: 'direct',
+        actualExt: 'mp4',
         clientType,
         ua,
         title,
@@ -521,7 +530,7 @@ async function runCobaltApi(job, videoId, spec, dlCfg, setProg) {
 }
 
 // ── Moteur 3A : Appels directs youtubei.googleapis.com (évite www.youtube.com 403) ──
-async function extractViaGoogleApis(videoId, spec, dlCfg) {
+async function extractViaGoogleApis(videoId, spec, dlCfg, hasFfmpeg) {
   const visitorData = await getFreshVisitorData(dlCfg)
   const rawClients = [
     {
@@ -544,7 +553,7 @@ async function extractViaGoogleApis(videoId, spec, dlCfg) {
     },
   ]
 
-  const ordered = spec.fmt === '360'
+  const ordered = (spec.fmt === '360' || (!spec.isAudio && !hasFfmpeg))
     ? [rawClients[1], rawClients[0], rawClients[2]]
     : [rawClients[0], rawClients[1], rawClients[2]]
 
@@ -577,7 +586,7 @@ async function extractViaGoogleApis(videoId, spec, dlCfg) {
 
       const title = data?.videoDetails?.title || videoId
       const dur = Number(data?.videoDetails?.lengthSeconds) || 0
-      const picked = await selectFromStreamingData(data.streamingData, title, dur, rc.name, rc.ua, null, spec, dlCfg.downloadProxyUrl)
+      const picked = await selectFromStreamingData(data.streamingData, title, dur, rc.name, rc.ua, null, spec, dlCfg.downloadProxyUrl, hasFfmpeg)
       if (picked) return picked
     } catch (err) {
       if (err.message && err.message.includes('trop volumineuse')) throw err
@@ -589,10 +598,11 @@ async function extractViaGoogleApis(videoId, spec, dlCfg) {
 
 // ── Moteur 3B : youtubei.js multi-client (avec vraie session + cookie/proxy optionnels) ──
 async function extractVerifiedStreams(videoId, spec, dlCfg) {
-  const gapiRes = await extractViaGoogleApis(videoId, spec, dlCfg)
+  const hasFfmpeg = await checkSystemFfmpeg()
+  const gapiRes = await extractViaGoogleApis(videoId, spec, dlCfg, hasFfmpeg)
   if (gapiRes && !gapiRes._error) return gapiRes
 
-  const clientOrder = spec.fmt === '360'
+  const clientOrder = (spec.fmt === '360' || (!spec.isAudio && !hasFfmpeg))
     ? ['ANDROID', 'IOS', 'TV', 'WEB']
     : ['IOS', 'ANDROID', 'TV', 'WEB']
 
@@ -615,7 +625,7 @@ async function extractVerifiedStreams(videoId, spec, dlCfg) {
       const ua = CLIENT_UA[clientType] || CLIENT_UA.IOS
       const player = yt.session?.player || null
 
-      const picked = await selectFromStreamingData(sd, title, durationSec, clientType, ua, player, spec, dlCfg.downloadProxyUrl)
+      const picked = await selectFromStreamingData(sd, title, durationSec, clientType, ua, player, spec, dlCfg.downloadProxyUrl, hasFfmpeg)
       if (picked) return picked
     } catch (err) {
       if (err.message && err.message.includes('trop volumineuse')) throw err
@@ -792,8 +802,8 @@ function formatUserError(rawMessage, dlCfg) {
   if (/403|LOGIN_REQUIRED|Sign in to confirm|not a bot|UNPLAYABLE/i.test(m)) {
     const hasBypass = !!(dlCfg.downloadApiKey || dlCfg.youtubeCookie || dlCfg.downloadProxyUrl || dlCfg.cobaltApiUrl)
     return hasBypass
-      ? "YouTube a temporairement restreint l'accès à cette vidéo. Vérifiez votre clé/cookie dans Administration > Plateforme > Clés API ou réessayez un autre format."
-      : "YouTube bloque les téléchargements directs depuis l'IP du serveur (anti-bot 403). L'administrateur doit renseigner une clé API (video-download-api.com), un cookie YouTube ou un proxy dans Administration > Plateforme > Clés API."
+      ? "YouTube a temporairement restreint l'accès à cette vidéo. Vérifiez votre clé API ou cookie dans Administration > Plateforme > Clés API, ou essayez un autre format."
+      : "YouTube bloque les téléchargements directs depuis l'IP de l'hébergeur (erreur 403 / anti-bot). Renseignez une clé API (video-download-api.com) ou un cookie YouTube dans Administration > Plateforme > Clés API."
   }
   if (/unavailable|private|introuvable/i.test(m)) {
     return 'Cette vidéo est privée, restreinte ou indisponible au téléchargement.'
@@ -902,7 +912,8 @@ async function processJob(job, videoId, spec) {
     }
 
     if (extracted.title) job.title = extracted.title
-    job.filename = sanitizeFilename(job.title || videoId, spec.ext)
+    if (extracted.actualExt) job.ext = extracted.actualExt
+    job.filename = sanitizeFilename(job.title || videoId, job.ext)
 
     if (extracted.mode === 'direct') {
       job.mode = 'proxy'
