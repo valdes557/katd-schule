@@ -492,7 +492,7 @@ async function runExternalLoaderApi(job, videoId, spec, dlCfg, setProg) {
   job.filename = sanitizeFilename(job.title || videoId, spec.ext)
 
   const start = Date.now()
-  const maxWaitMs = 95000
+  const maxWaitMs = 300000 // jusqu'à 5 min pour les vidéos longues (2h–3h)
   while (Date.now() - start < maxWaitMs) {
     await new Promise((r) => setTimeout(r, 1200))
     const pRes = await fetch(initData.progress_url, {
@@ -508,6 +508,7 @@ async function runExternalLoaderApi(job, videoId, spec, dlCfg, setProg) {
       job.proxyUrl = pData.download_url
       job.proxyUa = CLIENT_UA.WEB
       job.proxySimple = true
+      job.directRedirect = true // savenow.to envoie déjà Content-Disposition: attachment (évite tout timeout cPanel/Node sur vidéos longues)
       job.proxyUrlProxy = ''
       job.fileSize = 0
       job.mimeType = spec.ext === 'mp3' ? 'audio/mpeg' : spec.ext === 'm4a' ? 'audio/mp4' : 'video/mp4'
@@ -551,6 +552,7 @@ async function runCobaltApi(job, videoId, spec, dlCfg, setProg) {
   job.proxyUrl = data.url
   job.proxyUa = CLIENT_UA.WEB
   job.proxySimple = true
+  job.directRedirect = true
   job.proxyUrlProxy = ''
   job.fileSize = 0
   job.mimeType = spec.ext === 'mp3' ? 'audio/mpeg' : spec.ext === 'm4a' ? 'audio/mp4' : 'video/mp4'
@@ -740,10 +742,12 @@ async function downloadToFile(url, destPath, ua, onBytes, expectedLength = 0, pr
     }
   }
 
+  const ac = new AbortController()
+  const connectTimer = setTimeout(() => ac.abort(new Error('Délai de connexion dépassé')), 30000)
   const res = await smartFetch(url, {
     headers: { 'User-Agent': ua || CLIENT_UA.IOS },
-    signal: AbortSignal.timeout(180000),
-  }, proxyUrl)
+    signal: ac.signal,
+  }, proxyUrl).finally(() => clearTimeout(connectTimer))
   if (!res.ok || !res.body) throw new Error(`Échec téléchargement du flux source (HTTP ${res.status})`)
   const fallbackTotal = Number(res.headers.get('content-length')) || 0
   let received = 0
@@ -1089,6 +1093,7 @@ function startDownloadJob(videoId, format, quality, initialTitle = '') {
     proxyUrl: null,
     proxyUa: null,
     proxySimple: false,
+    directRedirect: false,
     proxyUrlProxy: '',
     tempFiles: [],
     createdAt: Date.now(),
@@ -1138,14 +1143,27 @@ async function streamProxyRanged(url, ua, expectedLength, req, res, mimeType, fi
   res.setHeader('Content-Disposition', `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`)
   res.setHeader('Cache-Control', 'private, no-store')
 
+  if (typeof req.setTimeout === 'function') req.setTimeout(0)
+  if (typeof res.setTimeout === 'function') res.setTimeout(0)
+
   if (simple) {
-    const remoteRes = await smartFetch(url, {
-      headers: {
-        'User-Agent': ua || CLIENT_UA.WEB,
-        ...(req.headers.range ? { Range: req.headers.range } : {}),
-      },
-      signal: AbortSignal.timeout(180000),
-    }, proxyUrl)
+    // IMPORTANT : timeout uniquement sur l'établissement de la connexion (30s), JAMAIS sur le corps du flux
+    // sinon les vidéos longues (> 3 min de téléchargement) seraient tronquées silencieusement !
+    const ac = new AbortController()
+    const connectTimer = setTimeout(() => ac.abort(new Error('Délai de connexion dépassé')), 30000)
+    req.on('close', () => { if (!res.writableEnded) ac.abort() })
+    let remoteRes
+    try {
+      remoteRes = await smartFetch(url, {
+        headers: {
+          'User-Agent': ua || CLIENT_UA.WEB,
+          ...(req.headers.range ? { Range: req.headers.range } : {}),
+        },
+        signal: ac.signal,
+      }, proxyUrl)
+    } finally {
+      clearTimeout(connectTimer)
+    }
     if (!remoteRes.ok || !remoteRes.body) throw new Error(`HTTP ${remoteRes.status}`)
     if (remoteRes.status === 206) res.status(206)
     const cl = remoteRes.headers.get('content-length')
@@ -1198,10 +1216,18 @@ async function streamProxyRanged(url, ua, expectedLength, req, res, mimeType, fi
     return
   }
 
-  const remoteRes = await smartFetch(url, {
-    headers: { 'User-Agent': ua || CLIENT_UA.IOS },
-    signal: AbortSignal.timeout(180000),
-  }, proxyUrl)
+  const ac = new AbortController()
+  const connectTimer = setTimeout(() => ac.abort(new Error('Délai de connexion dépassé')), 30000)
+  req.on('close', () => { if (!res.writableEnded) ac.abort() })
+  let remoteRes
+  try {
+    remoteRes = await smartFetch(url, {
+      headers: { 'User-Agent': ua || CLIENT_UA.IOS },
+      signal: ac.signal,
+    }, proxyUrl)
+  } finally {
+    clearTimeout(connectTimer)
+  }
   if (!remoteRes.ok || !remoteRes.body) throw new Error(`HTTP ${remoteRes.status}`)
   const cl = remoteRes.headers.get('content-length')
   if (cl) res.setHeader('Content-Length', cl)

@@ -171,9 +171,19 @@ router.get('/download-job/:jobId', async (req, res) => {
     return res.status(404).send('Fichier expiré ou non disponible. Veuillez relancer le téléchargement.')
   }
 
+  if (typeof req.setTimeout === 'function') req.setTimeout(0)
+  if (typeof res.setTimeout === 'function') res.setTimeout(0)
+
   const safeFilename = youtubeDownload.sanitizeFilename(req.query.name || job.filename, job.ext)
 
   try {
+    // Redirection 302 directe vers le serveur de fichier final (savenow.to / Cobalt) qui fournit déjà
+    // Content-Disposition: attachment — évite toute coupure cPanel/Passenger/Node sur les vidéos longues (2h+).
+    if (job.mode === 'proxy' && job.directRedirect && job.proxyUrl) {
+      res.setHeader('Cache-Control', 'private, no-store')
+      return res.redirect(302, job.proxyUrl)
+    }
+
     if (job.mode === 'proxy' && job.proxyUrl) {
       await youtubeDownload.streamProxyRanged(
         job.proxyUrl,
@@ -240,7 +250,7 @@ router.get('/download/:videoId', protectOptional, async (req, res) => {
 
   try {
     const job = youtubeDownload.startDownloadJob(videoId, req.query.format, req.query.quality)
-    const maxWaitMs = 90000
+    const maxWaitMs = 240000 // jusqu'à 4 min pour les vidéos longues
     const start = Date.now()
 
     while (Date.now() - start < maxWaitMs) {

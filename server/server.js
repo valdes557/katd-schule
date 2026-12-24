@@ -270,6 +270,9 @@ app.use((err, req, res, next) => {
 })
 
 const PORT = process.env.PORT || 5000
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`🚀 Serveur KATD-SCHÜLE démarré sur http://localhost:${PORT}`)
 })
+// Désactive le timeout global de requête (défaut Node 22 = 5 min) pour ne jamais couper les longs téléchargements/uploads
+server.requestTimeout = 0
+server.headersTimeout = 60000

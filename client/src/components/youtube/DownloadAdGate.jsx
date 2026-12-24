@@ -193,7 +193,7 @@ export default function DownloadAdGate({ video, videoId: propVideoId, title: pro
       // Sondage régulier de l'état de préparation sur notre serveur
       let attempts = 0
       let consecutiveErrors = 0
-      const maxAttempts = 150 // ~3 min max pour les vidéos HD longues
+      const maxAttempts = 260 // ~5 min max pour les vidéos longues (2h–3h) en HD
 
       if (pollTimerRef.current) clearInterval(pollTimerRef.current)
 
