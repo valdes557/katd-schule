@@ -15,6 +15,7 @@ const CollectFeeRecord = require('../models/CollectFeeRecord')
 const CollectAdminWithdrawal = require('../models/CollectAdminWithdrawal')
 const Wallet = require('../models/Wallet')
 const WalletTransaction = require('../models/WalletTransaction')
+const WithdrawalRequest = require('../models/WithdrawalRequest')
 const User = require('../models/User')
 const wallet = require('../services/walletService')
 const ikeepay = require('../services/ikeepayService')
@@ -572,6 +573,14 @@ router.post('/agent/commission-withdraw', protect, async (req, res) => {
     }
 
     // Exécution du retrait
+    let payoutSucceeded = false
+    let payoutId = null
+    let payoutErrMsg = ''
+    const providerRef = 'wd_comm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)
+    const payoutPhone = phone || agent.phone
+    const payoutOperator = operator || 'mtn'
+    const payoutAccountName = accountName || agent.agencyName
+
     if (destination === 'wallet') {
       // Crédit du portefeuille principal de l'agent
       await wallet.credit(req.user._id, {
@@ -580,44 +589,97 @@ router.post('/agent/commission-withdraw', protect, async (req, res) => {
         description: 'Retrait de commissions de collecte (70%) vers portefeuille personnel',
         meta: { reason: 'agent_commission_withdraw', agentId: String(agent._id) },
       })
+      payoutSucceeded = true
     } else if (destination === 'momo') {
-      const payoutPhone = phone || agent.phone
       if (!payoutPhone) {
         return res.status(400).json({ message: 'Numéro Mobile Money requis pour le retrait.' })
       }
       try {
-        await ikeepay.createPayout({
+        const base = (process.env.SERVER_URL || '').replace(/\/$/, '')
+        const payout = await ikeepay.createPayout({
           amount: amt,
           phone: payoutPhone,
-          operator: operator || 'mtn',
-          accountName: accountName || agent.agencyName,
+          operator: payoutOperator,
+          accountName: payoutAccountName,
           country: 'CM',
           currency: 'XAF',
-          reference: 'wd_comm_' + Date.now(),
+          reference: providerRef,
+          callbackUrl: base ? base + '/api/payments/webhook' : undefined,
         })
+        if (payout && (payout.transaction_id || payout.id)) {
+          payoutSucceeded = true
+          payoutId = payout.transaction_id || payout.id
+        } else {
+          payoutErrMsg = "Aucune référence de virement renvoyée par Ikeepay"
+        }
       } catch (payoutErr) {
-        console.warn('[Commission Payout warning]:', payoutErr.message)
+        payoutErrMsg = payoutErr.message || 'Échec du virement automatique Ikeepay'
+        console.warn('[Commission Payout warning]:', payoutErrMsg)
       }
     }
 
     // Débit du solde commissions
+    const nowDate = new Date()
     agent.commissionBalance = Math.max(0, (agent.commissionBalance || 0) - amt)
     agent.commissionTotalWithdrawn = (agent.commissionTotalWithdrawn || 0) + amt
-    agent.lastCommissionWithdrawal = new Date()
+    agent.lastCommissionWithdrawal = nowDate
     agent.commissionWithdrawals.push({
       amount: amt,
       destination,
-      phone: phone || agent.phone || '',
-      operator: operator || '',
-      accountName: accountName || agent.agencyName || '',
-      withdrawnAt: new Date(),
-      status: 'completed',
+      phone: payoutPhone || '',
+      operator: payoutOperator || '',
+      accountName: payoutAccountName || '',
+      withdrawnAt: nowDate,
+      status: destination === 'momo' ? (payoutSucceeded ? 'completed' : 'pending') : 'completed',
     })
     await agent.save()
 
+    // Pour tout retrait Mobile Money, enregistrer une WithdrawalRequest visible dans Administration > Gestion des transactions
+    // afin que l'administrateur puisse suivre, payer ou annuler/rembourser sur le compte commissions de collecte.
+    if (destination === 'momo') {
+      try {
+        const createdSubdoc = agent.commissionWithdrawals[agent.commissionWithdrawals.length - 1]
+        const userWallet = await wallet.getOrCreateWallet(req.user._id, {
+          role: req.user.role === 'super_admin' ? 'admin' : (['directeur', 'enseignant', 'utilisateur', 'admin'].includes(req.user.role) ? req.user.role : 'utilisateur'),
+          school: req.user.school || null,
+        })
+        await WithdrawalRequest.create({
+          user: req.user._id,
+          wallet: userWallet._id,
+          role: ['directeur', 'enseignant', 'utilisateur', 'admin'].includes(req.user.role) ? req.user.role : 'utilisateur',
+          school: req.user.school || null,
+          amount: amt,
+          fee: 0,
+          netAmount: amt,
+          currency: 'XAF',
+          country: 'CM',
+          momoNumber: payoutPhone,
+          momoOperator: payoutOperator,
+          accountName: payoutAccountName,
+          reason: 'Retrait commissions de collecte (70%)',
+          source: 'collect_commission',
+          collectAgent: agent._id,
+          commissionWithdrawalId: createdSubdoc ? createdSubdoc._id : null,
+          status: payoutSucceeded ? 'paid' : 'pending',
+          providerRef,
+          providerPayoutId: payoutId,
+          dueAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+          processedAt: payoutSucceeded ? nowDate : null,
+          adminNote: payoutSucceeded
+            ? 'Virement automatique Ikeepay envoyé (ID: ' + payoutId + ')'
+            : 'Échec virement auto Ikeepay : ' + payoutErrMsg,
+        })
+      } catch (wrErr) {
+        console.error('[Commission WithdrawalRequest create error]:', wrErr.message)
+      }
+    }
+
     res.json({
       success: true,
-      message: 'Retrait de vos commissions de ' + amt.toLocaleString('fr-FR') + ' FCFA effectué avec succès !',
+      pending: destination === 'momo' && !payoutSucceeded,
+      message: destination === 'momo' && !payoutSucceeded
+        ? 'Demande de retrait de vos commissions de ' + amt.toLocaleString('fr-FR') + ' FCFA enregistrée (en attente de validation administrateur).'
+        : 'Retrait de vos commissions de ' + amt.toLocaleString('fr-FR') + ' FCFA effectué avec succès !',
       commissionBalance: agent.commissionBalance,
       lastCommissionWithdrawal: agent.lastCommissionWithdrawal,
     })

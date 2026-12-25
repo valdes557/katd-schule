@@ -24,6 +24,10 @@ const withdrawalSchema = new mongoose.Schema(
       default: 'pending',
       index: true,
     },
+    // Source des fonds : portefeuille principal ('wallet') ou portefeuille commissions collecte ('collect_commission')
+    source: { type: String, enum: ['wallet', 'collect_commission'], default: 'wallet', index: true },
+    collectAgent: { type: mongoose.Schema.Types.ObjectId, ref: 'CollectAgent', default: null },
+    commissionWithdrawalId: { type: mongoose.Schema.Types.ObjectId, default: null },
     // Payout Ikeepay : notre référence externe (préfixe wd_) + id de payout du prestataire
     providerRef: { type: String, default: null, index: true },
     providerPayoutId: { type: String, default: null },

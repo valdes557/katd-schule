@@ -6,6 +6,7 @@ const { protect } = require('../middleware/auth')
 const User = require('../models/User')
 const Wallet = require('../models/Wallet')
 const WithdrawalRequest = require('../models/WithdrawalRequest')
+const CollectAgent = require('../models/CollectAgent')
 const PaymentIntent = require('../models/PaymentIntent')
 const WalletTransaction = require('../models/WalletTransaction')
 const IkeepayConfig = require('../models/IkeepayConfig')
@@ -23,6 +24,46 @@ function adminOnly(req, res, next){ if(!isAdmin(req.user)) return res.status(403
 // Garde stricte : rôle super_admin (clés API). L'email ADMIN_EMAIL ne sert PAS à se connecter,
 // il reçoit uniquement le code de déverrouillage (voir route /ikeepay/request-code).
 function superAdminOnly(req, res, next){ if(req.user.role !== 'super_admin') return res.status(403).json({ message: 'Action réservée au super-administrateur' }); next() }
+
+// Synchronise le sous-document CollectAgent.commissionWithdrawals lors d'un paiement ou d'un remboursement admin.
+async function syncCollectCommissionWithdrawal(wr, action) {
+  if (!wr || wr.source !== 'collect_commission') return null
+  const agent = wr.collectAgent
+    ? await CollectAgent.findById(wr.collectAgent)
+    : await CollectAgent.findOne({ user: wr.user })
+  if (!agent) return null
+
+  let sub = null
+  if (wr.commissionWithdrawalId && Array.isArray(agent.commissionWithdrawals)) {
+    sub = agent.commissionWithdrawals.id(wr.commissionWithdrawalId)
+  }
+  if (!sub && Array.isArray(agent.commissionWithdrawals)) {
+    sub = [...agent.commissionWithdrawals]
+      .reverse()
+      .find((w) => w.destination === 'momo' && Number(w.amount) === Number(wr.amount) && w.status !== 'rejected')
+  }
+
+  if (action === 'paid') {
+    if (sub) sub.status = 'completed'
+    await agent.save()
+    return agent
+  }
+
+  if (action === 'refund') {
+    const amt = Number(wr.amount) || 0
+    agent.commissionBalance = (agent.commissionBalance || 0) + amt
+    agent.commissionTotalWithdrawn = Math.max(0, (agent.commissionTotalWithdrawn || 0) - amt)
+    if (sub) sub.status = 'rejected'
+    // Recalcule la date du dernier retrait valide pour ne pas bloquer l'agent 30 jours suite à une annulation
+    const validWithdrawals = (agent.commissionWithdrawals || [])
+      .filter((w) => w.status !== 'rejected' && w.withdrawnAt)
+      .sort((a, b) => new Date(b.withdrawnAt) - new Date(a.withdrawnAt))
+    agent.lastCommissionWithdrawal = validWithdrawals.length ? validWithdrawals[0].withdrawnAt : null
+    await agent.save()
+    return agent
+  }
+  return agent
+}
 
 // ───────────────────── RETRAITS (file 24h & Ikeepay Payout) ─────────────────────
 // GET /api/admin/withdrawals?status=pending|paid|rejected|all
@@ -69,10 +110,13 @@ router.post('/withdrawals/:id/payout', protect, adminOnly, async (req, res) => {
       wr.adminNote = 'Virement Ikeepay envoyé avec succès (ID: ' + (payout.transaction_id || payout.id) + ')'
       await wr.save()
 
-      // Si le montant était encore verrouillé, on le débloque définitivement
-      try {
-        await wallet.settleLocked(wr.user, wr.amount)
-      } catch (_) {}
+      // Si le retrait provient des commissions collecte, on met à jour son statut chez l'agent ;
+      // sinon, on débloque définitivement le montant verrouillé sur le portefeuille principal.
+      if (wr.source === 'collect_commission') {
+        try { await syncCollectCommissionWithdrawal(wr, 'paid') } catch (_) {}
+      } else {
+        try { await wallet.settleLocked(wr.user, wr.amount) } catch (_) {}
+      }
 
       try {
         const u = await User.findById(wr.user)
@@ -120,7 +164,11 @@ router.put('/withdrawals/:id/pay', protect, adminOnly, async (req, res) => {
     if (!wr) return res.status(404).json({ message: 'Demande introuvable' })
     if (wr.status === 'paid') return res.json({ success: true, message: 'Déjà payé' })
     if (wr.status === 'rejected') return res.status(400).json({ message: 'Demande déjà rejetée' })
-    await wallet.settleLocked(wr.user, wr.amount)
+    if (wr.source === 'collect_commission') {
+      await syncCollectCommissionWithdrawal(wr, 'paid')
+    } else {
+      await wallet.settleLocked(wr.user, wr.amount)
+    }
     wr.status = 'paid'; wr.processedBy = req.user._id; wr.processedAt = new Date()
     wr.adminNote = req.body.note || 'Payé manuellement par admin (sans appel Ikeepay)'
     await wr.save()
@@ -131,15 +179,22 @@ router.put('/withdrawals/:id/pay', protect, adminOnly, async (req, res) => {
   } catch (err) { res.status(500).json({ message: err.message }) }
 })
 
-// POST /api/admin/withdrawals/:id/refund — annuler et rembourser le portefeuille de l'utilisateur
-router.post('/withdrawals/:id/refund', protect, adminOnly, async (req, res) => {
+// Handler partagé : annuler un retrait et recréditer le compte source (portefeuille principal OU commissions collecte)
+async function handleRefundWithdrawal(req, res) {
   try {
     const wr = await WithdrawalRequest.findById(req.params.id)
     if (!wr) return res.status(404).json({ message: 'Demande introuvable' })
     if (wr.status === 'rejected') return res.json({ success: true, message: 'Déjà rejeté et remboursé' })
 
-    const reason = req.body.reason || 'Remboursement par l\'administrateur'
-    if (wr.status === 'pending') {
+    const reason = (req.body && req.body.reason) || "Remboursement par l'administrateur"
+    const isCollectComm = wr.source === 'collect_commission'
+
+    if (isCollectComm) {
+      const updatedAgent = await syncCollectCommissionWithdrawal(wr, 'refund')
+      if (!updatedAgent) {
+        return res.status(404).json({ message: 'Compte agent de collecte introuvable pour recréditer les commissions.' })
+      }
+    } else if (wr.status === 'pending') {
       await wallet.unlock(wr.user, wr.amount)
     } else {
       // Si déjà marqué payé par erreur sans virement réel, on recrédite le solde
@@ -150,11 +205,12 @@ router.post('/withdrawals/:id/refund', protect, adminOnly, async (req, res) => {
       })
     }
 
+    const accountLabel = isCollectComm ? 'votre compte commissions de collecte' : 'votre portefeuille'
     wr.status = 'rejected'
     wr.processedBy = req.user._id
     wr.processedAt = new Date()
     wr.rejectionReason = reason
-    wr.adminNote = 'Remboursé sur le portefeuille : ' + reason
+    wr.adminNote = (isCollectComm ? 'Remboursé sur le compte commissions de collecte : ' : 'Remboursé sur le portefeuille : ') + reason
     await wr.save()
 
     try {
@@ -163,19 +219,25 @@ router.post('/withdrawals/:id/refund', protect, adminOnly, async (req, res) => {
         await sendEmail({
           to: u.email,
           subject: 'Retrait remboursé — KATD-SCHÜLE',
-          html: '<p>Votre demande de retrait de <b>' + wr.amount.toLocaleString('fr-FR') + ' FCFA</b> a été annulée et le montant recrédité sur votre portefeuille.</p><p>Motif : ' + reason + '</p>',
+          html: '<p>Votre demande de retrait de <b>' + wr.amount.toLocaleString('fr-FR') + ' FCFA</b> a été annulée et le montant recrédité sur ' + accountLabel + '.</p><p>Motif : ' + reason + '</p>',
         })
       }
     } catch (e) {}
 
-    res.json({ success: true, message: 'Demande annulée et montant de ' + wr.amount.toLocaleString('fr-FR') + ' FCFA remboursé sur le portefeuille.' })
+    res.json({
+      success: true,
+      message: 'Demande annulée et montant de ' + wr.amount.toLocaleString('fr-FR') + ' FCFA recrédité sur ' + (isCollectComm ? 'le compte commissions de collecte.' : 'le portefeuille.'),
+    })
   } catch (err) { res.status(500).json({ message: err.message }) }
-})
+}
+
+// POST /api/admin/withdrawals/:id/refund — annuler et rembourser le compte source de l'utilisateur
+router.post('/withdrawals/:id/refund', protect, adminOnly, handleRefundWithdrawal)
 
 // PUT /api/admin/withdrawals/:id/reject — alias de rejet
 router.put('/withdrawals/:id/reject', protect, adminOnly, async (req, res) => {
-  req.body = { reason: req.body.reason || 'Rejeté par administrateur' }
-  return router.handle({ ...req, method: 'POST', url: `/${req.params.id}/refund` }, res)
+  req.body = { reason: (req.body && req.body.reason) || 'Rejeté par administrateur' }
+  return handleRefundWithdrawal(req, res)
 })
 
 // GET /api/admin/withdrawal-config — consultation du seuil minimum de retrait
@@ -376,7 +438,49 @@ router.get('/transactions', protect, adminOnly, async (req, res) => {
       .populate('school', 'name')
       .limit(3000).lean()
 
-    let items = [...walletDocs.map(normalizeWalletTx), ...intentDocs.map(normalizeIntent)]
+    // Retraits de commissions de collecte Mobile Money (source 'collect_commission', hors WalletTransaction)
+    const commWrDocs = await WithdrawalRequest.find({
+      ...dateFilter,
+      source: 'collect_commission',
+    }).sort({ createdAt: -1 })
+      .populate('user', 'name role email phone matricule walletAccountNo')
+      .limit(1000).lean()
+
+    const WR_STATUS_MAP = { pending: 'pending', processing: 'pending', paid: 'completed', rejected: 'rejected' }
+    const commWrItems = commWrDocs.map((wr) => {
+      const u = wr.user || {}
+      return {
+        _id: 'wr_' + wr._id,
+        source: 'collect_commission',
+        date: wr.createdAt,
+        category: 'withdrawal',
+        categoryLabel: 'Retrait commissions collecte',
+        direction: 'debit',
+        amount: wr.amount,
+        currency: wr.currency || 'XAF',
+        status: WR_STATUS_MAP[wr.status] || 'pending',
+        withdrawal: {
+          id: String(wr._id),
+          status: wr.status,
+          source: 'collect_commission',
+          momoNumber: wr.momoNumber || '',
+          momoOperator: wr.momoOperator || '',
+          accountName: wr.accountName || '',
+          fee: wr.fee || 0,
+          netAmount: wr.netAmount || wr.amount,
+        },
+        actor: {
+          id: u._id, name: u.name || wr.accountName || '—', role: u.role || wr.role || '',
+          email: u.email || '', phone: u.phone || wr.momoNumber || '',
+          matricule: u.matricule || '', accountNo: u.walletAccountNo || '',
+          group: roleGroup(u.role || wr.role),
+        },
+        counterparty: null,
+        description: (wr.reason || 'Retrait commissions de collecte (70%)') + ' vers ' + (wr.momoOperator || 'MoMo').toUpperCase() + ' ' + wr.momoNumber,
+      }
+    })
+
+    let items = [...walletDocs.map(normalizeWalletTx), ...intentDocs.map(normalizeIntent), ...commWrItems]
 
     // Filtres en mémoire (sur l'union normalisée)
     if (category) items = items.filter((i) => i.category === category)

@@ -115,14 +115,16 @@ function PendingWithdrawals({ onProcessed }) {
     }
   }
 
-  // 2. Annuler et rembourser le portefeuille de l'utilisateur
+  // 2. Annuler et rembourser le compte source de l'utilisateur (portefeuille principal OU commissions collecte)
   const handleRefund = async (wr) => {
-    const reason = window.prompt("Motif du remboursement au portefeuille de l'utilisateur :", "Annulation de la demande de retrait")
+    const isComm = wr.source === 'collect_commission'
+    const targetLabel = isComm ? 'le compte commissions de collecte' : 'le portefeuille'
+    const reason = window.prompt(`Motif du remboursement sur ${targetLabel} de l'utilisateur :`, "Annulation de la demande de retrait")
     if (reason === null) return
     setBusyId(wr._id); setError(''); setMsg('')
     try {
-      await walletAdminApi.refundWithdrawal(wr._id, reason)
-      flash(`Retrait remboursé : ${fmt(wr.amount)} FCFA ont été recrédités au solde de l'utilisateur.`)
+      const res = await walletAdminApi.refundWithdrawal(wr._id, reason)
+      flash(res?.message || `Retrait remboursé : ${fmt(wr.amount)} FCFA ont été recrédités sur ${targetLabel}.`)
       refresh()
       onProcessed?.()
     } catch (e) {
@@ -263,7 +265,15 @@ function PendingWithdrawals({ onProcessed }) {
                     <td className="px-4 py-3 text-gray-500 whitespace-nowrap text-xs">{fmtDate(wr.createdAt)}</td>
                     <td className="px-4 py-3">
                       <div className="font-medium text-gray-900">{wr.user?.name || '—'}</div>
-                      <div className="text-xs text-gray-500">{ROLE_LABELS[wr.user?.role] || wr.user?.role || '—'}</div>
+                      <div className="text-xs text-gray-500 flex items-center gap-1.5 flex-wrap">
+                        <span>{ROLE_LABELS[wr.user?.role] || wr.user?.role || '—'}</span>
+                        {wr.source === 'collect_commission' && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                            Commissions Collecte
+                          </span>
+                        )}
+                      </div>
+                      {wr.user?.email && <div className="text-[11px] text-gray-400">{wr.user.email}</div>}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <div className="font-mono font-semibold text-gray-900 flex items-center gap-1.5"><Phone size={13} className="text-gray-400" /> {wr.momoNumber}</div>
